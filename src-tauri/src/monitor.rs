@@ -2,6 +2,7 @@ use nvml_wrapper::{enum_wrappers::device::TemperatureSensor, Nvml};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
 use sysinfo::{Components, CpuRefreshKind, RefreshKind, System};
 
@@ -1060,6 +1061,35 @@ impl Monitor {
 
     #[cfg(not(windows))]
     fn reset_amd_fan_raw(&self, _position: usize) {}
+
+    // ── Release on exit ──────────────────────────────────────────────
+
+    /// Hands every fan this app is driving back to the driver's automatic control.
+    /// Does not touch the saved overrides, so the next start applies them again.
+    fn release_fans_to_auto(&self) {
+        for idx in app_driven_fans(&self.fan_overrides, &self.safety_active) {
+            eprintln!("[HybridGauge] Exit: NVIDIA GPU{idx} fan → auto");
+            self.reset_fan_raw(idx);
+        }
+        for pos in app_driven_fans(&self.amd_fan_overrides, &self.amd_safety_active) {
+            eprintln!("[HybridGauge] Exit: AMD GPU{pos} fan → auto");
+            self.reset_amd_fan_raw(pos);
+        }
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.release_fans_to_auto();
+    }
+}
+
+/// Fans with a manual override, plus fans the safety override holds at 100%.
+fn app_driven_fans<K: Copy + Eq + Hash>(
+    overrides: &HashMap<K, u32>,
+    safety_active: &HashSet<K>,
+) -> HashSet<K> {
+    overrides.keys().chain(safety_active).copied().collect()
 }
 
 // ── AMD temperature fallbacks ──────────────────────────────────────────
@@ -1214,5 +1244,23 @@ fn extract_u64(v: Option<Variant>) -> Option<u64> {
         Variant::I8(n) if n >= 0  => Some(n as u64),
         Variant::I4(n) if n >= 0  => Some(n as u64),
         _ => None,
+    }
+}
+
+// Keep hardware out of these tests: `Monitor::new()` would apply the saved fan speeds.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_driven_fans_covers_overrides_and_safety_once_each() {
+        let overrides = HashMap::from([(0u32, 60), (1, 40)]);
+        let safety = HashSet::from([1u32, 2]);
+        assert_eq!(app_driven_fans(&overrides, &safety), HashSet::from([0, 1, 2]));
+    }
+
+    #[test]
+    fn app_driven_fans_is_empty_when_everything_is_automatic() {
+        assert!(app_driven_fans(&HashMap::<usize, u32>::new(), &HashSet::new()).is_empty());
     }
 }
